@@ -2,7 +2,6 @@ package cz.mei.plugin;
 
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import org.bukkit.*;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -13,14 +12,19 @@ import org.bukkit.generator.LimitedRegion;
 import org.bukkit.generator.WorldInfo;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.util.noise.SimplexOctaveGenerator;
-import java.io.*;
+
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.*;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 
-/** Underworld je primo v Netheru, v prazdnem prostoru pod bedrockem (y -512 az 0). */
+/** Underworld primo v Netheru (y -512 az 0) se 100 temnymi biomy a vlastnimi strukturami. */
 final class Underworld extends BlockPopulator implements Listener {
     private static final int FLOOR = -512;
+    private static final int HEIGHT = 768;
+    private static final int LOGICAL_HEIGHT = 640;
+
     private final Main plugin;
     private final NamespacedKey forced;
 
@@ -31,7 +35,9 @@ final class Underworld extends BlockPopulator implements Listener {
 
     void start() {
         World nether = Bukkit.getWorlds().stream()
-                .filter(w -> w.getEnvironment() == World.Environment.NETHER).findFirst().orElse(null);
+                .filter(w -> w.getEnvironment() == World.Environment.NETHER)
+                .findFirst()
+                .orElse(null);
         if (nether == null) {
             plugin.getLogger().warning("Nether neni povoleny, Underworld nepojede.");
             return;
@@ -42,29 +48,51 @@ final class Underworld extends BlockPopulator implements Listener {
         }
         nether.getPopulators().add(this);
         Bukkit.getScheduler().runTaskTimer(plugin, this::modes, 10L, 10L);
+        plugin.getLogger().info("Underworld aktivni (100 bioma, minHeight=" + nether.getMinHeight() + ").");
     }
 
-    /** Vezme vanilla nastaveni Netheru primo ze serveru a jen ho prodlouzi dolu. */
     private void installDatapack() {
-        String path = "data/minecraft/dimension_type/the_nether.json";
-        try (InputStream in = Bukkit.getServer().getClass().getResourceAsStream("/" + path)) {
-            if (in == null) throw new IOException("vanilla soubor nenalezen");
-            JsonObject json = JsonParser.parseReader(new InputStreamReader(in, StandardCharsets.UTF_8)).getAsJsonObject();
+        String relDim = "data/minecraft/dimension_type/the_nether.json";
+        try {
+            JsonObject json = new JsonObject();
+            json.addProperty("ultrawarm", true);
+            json.addProperty("natural", false);
+            json.addProperty("coordinate_scale", 8.0);
+            json.addProperty("has_skylight", false);
+            json.addProperty("has_ceiling", true);
+            json.addProperty("ambient_light", 0.08);
+            json.addProperty("fixed_time", 18000);
+            json.addProperty("monster_spawn_light_level", 7);
+            json.addProperty("monster_spawn_block_light_limit", 15);
+            json.addProperty("piglin_safe", true);
+            json.addProperty("respawn_anchor_works", true);
+            json.addProperty("bed_works", false);
+            json.addProperty("has_raids", false);
             json.addProperty("min_y", FLOOR);
-            json.addProperty("height", 768);
-            json.addProperty("logical_height", 640);
-            Path pack = Bukkit.getWorlds().get(0).getWorldFolder().toPath().resolve("datapacks/meiplugin_underworld");
-            Files.createDirectories(pack.resolve(path).getParent());
-            Files.writeString(pack.resolve(path), new GsonBuilder().setPrettyPrinting().create().toJson(json));
-            Files.writeString(pack.resolve("pack.mcmeta"),
-                    "{\"pack\":{\"description\":\"MeiPlugin Underworld\",\"min_format\":94,\"max_format\":94}}");
+            json.addProperty("height", HEIGHT);
+            json.addProperty("logical_height", LOGICAL_HEIGHT);
+            json.addProperty("infiniburn", "#minecraft:infiniburn_nether");
+            json.addProperty("effects", "minecraft:the_nether");
+
+            Path pack = Bukkit.getWorlds().get(0).getWorldFolder().toPath()
+                    .resolve("datapacks/meiplugin_underworld");
+            Files.createDirectories(pack.resolve(relDim).getParent());
+            Files.writeString(
+                    pack.resolve(relDim),
+                    new GsonBuilder().setPrettyPrinting().create().toJson(json),
+                    StandardCharsets.UTF_8
+            );
+            Files.writeString(
+                    pack.resolve("pack.mcmeta"),
+                    "{\"pack\":{\"pack_format\":48,\"description\":\"MeiPlugin Underworld 100 Biomes\"}}",
+                    StandardCharsets.UTF_8
+            );
             plugin.getLogger().warning("UNDERWORLD: datapack nainstalovan. RESTARTUJ server.");
         } catch (IOException e) {
             plugin.getLogger().severe("Datapack se nepodarilo vytvorit: " + e.getMessage());
         }
     }
 
-    // ---------- kdo muze stavet ----------
     boolean canBuild(UUID id) {
         return plugin.getConfig().getStringList("underworld-builders").contains(id.toString());
     }
@@ -91,79 +119,198 @@ final class Underworld extends BlockPopulator implements Listener {
         }
     }
 
-    /** Pad z Netheru dolu (stovky bloku) nezabiji. Bezne pady v Underworldu zranuji dal. */
     @EventHandler
     public void fall(EntityDamageEvent e) {
-        if (e.getCause() == EntityDamageEvent.DamageCause.FALL && e.getDamage() > 200
-                && e.getEntity() instanceof Player p
-                && p.getWorld().getEnvironment() == World.Environment.NETHER && p.getLocation().getY() < 0) {
+        if (!(e.getEntity() instanceof Player p)) return;
+        if (p.getWorld().getEnvironment() != World.Environment.NETHER) return;
+        if (p.getLocation().getY() >= 0) return;
+        if (e.getCause() == EntityDamageEvent.DamageCause.FALL && p.getFallDistance() > 80f) {
             e.setCancelled(true);
+            p.setFallDistance(0f);
         }
     }
 
-    // ---------- generovani ----------
-    private enum Zone { DEAD_FOREST, CRYSTALS, FROZEN, ASHLANDS, SOUL_VALLEY }
+    // ---------- 100 tmavych biomu ----------
+    private enum Prop { PILLAR, SPIRE, RIBS, CRYSTAL, LANTERN_ARCH, CRYPT, BRAZIER }
 
-    private static SimplexOctaveGenerator noise(long seed, int octaves, double scale) {
-        SimplexOctaveGenerator n = new SimplexOctaveGenerator(seed, octaves);
-        n.setScale(scale);
-        return n;
+    private record DarkBiome(
+            String id,
+            Material top,
+            Material alt,
+            Material accent,
+            Prop prop
+    ) {}
+
+    private static final List<DarkBiome> BIOMES = buildBiomes();
+
+    private static List<DarkBiome> buildBiomes() {
+        Material[] tops = {
+                Material.DEEPSLATE_TILES, Material.BLACKSTONE, Material.BASALT, Material.SOUL_SOIL,
+                Material.SOUL_SAND, Material.TUFF, Material.SMOOTH_BASALT, Material.COBBLED_DEEPSLATE,
+                Material.POLISHED_BLACKSTONE_BRICKS, Material.CRACKED_DEEPSLATE_TILES
+        };
+        Material[] alts = {
+                Material.DEEPSLATE, Material.GRAVEL, Material.MAGMA_BLOCK, Material.OBSIDIAN,
+                Material.CRYING_OBSIDIAN, Material.POLISHED_BASALT, Material.CHISELED_DEEPSLATE, Material.CALCITE
+        };
+        Material[] accents = {
+                Material.SOUL_LANTERN, Material.SCULK, Material.AMETHYST_CLUSTER, Material.REDSTONE_LAMP,
+                Material.LIME_STAINED_GLASS, Material.PURPLE_STAINED_GLASS, Material.CHAIN, Material.BONE_BLOCK
+        };
+        String[] prefixes = {
+                "Ashen", "Hollow", "Sunken", "Dread", "Obsidian", "Cinder", "Gloom", "Wraith", "Crypt", "Abyssal"
+        };
+        String[] suffixes = {
+                "Mire", "Spire", "Catacombs", "Vault", "Reach", "Fissure", "Choir", "Trench", "Bastion", "Shrine"
+        };
+        Prop[] props = Prop.values();
+
+        List<DarkBiome> list = new ArrayList<>(100);
+        for (int i = 0; i < 100; i++) {
+            String name = prefixes[i / 10] + " " + suffixes[i % 10];
+            list.add(new DarkBiome(
+                    name,
+                    tops[i % tops.length],
+                    alts[(i * 3) % alts.length],
+                    accents[(i * 7) % accents.length],
+                    props[(i * 5) % props.length]
+            ));
+        }
+        return List.copyOf(list);
     }
 
-    private static int height(long seed, int x, int z) {
-        return -492 + (int) Math.round(noise(seed, 4, 0.012).noise(x, z, 0.5, 0.5, true) * 14);
+    static DarkBiome biomeAt(long seed, int x, int z) {
+        int gx = Math.floorDiv(x, 192);
+        int gz = Math.floorDiv(z, 192);
+        long h = mix(seed ^ (gx * 341873128712L) ^ (gz * 132897987541L));
+        int idx = (int) Math.floorMod(h, BIOMES.size());
+        return BIOMES.get(idx);
     }
 
-    private static Zone zone(long seed, int x, int z) {
-        double a = noise(seed + 11, 2, 0.0035).noise(x, z, 0.5, 0.5, true);
-        double b = noise(seed + 23, 2, 0.0035).noise(x, z, 0.5, 0.5, true);
-        if (Math.abs(a) < 0.15 && Math.abs(b) < 0.15) return Zone.DEAD_FOREST;
-        if (a > 0) return b > 0 ? Zone.FROZEN : Zone.CRYSTALS;
-        return b > 0 ? Zone.ASHLANDS : Zone.SOUL_VALLEY;
+    private static long mix(long z) {
+        z = (z ^ (z >>> 30)) * 0xbf58476d1ce4e5b9L;
+        z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
+        return z ^ (z >>> 31);
     }
 
     @Override
     public void populate(WorldInfo info, Random r, int cx, int cz, LimitedRegion g) {
         long seed = info.getSeed();
-        SimplexOctaveGenerator detail = noise(seed + 7, 2, 0.04);
-        for (int x = cx * 16; x < cx * 16 + 16; x++) {
-            for (int z = cz * 16; z < cz * 16 + 16; z++) {
+        SimplexOctaveGenerator heightNoise = new SimplexOctaveGenerator(seed, 3);
+        heightNoise.setScale(0.012);
+        SimplexOctaveGenerator detailNoise = new SimplexOctaveGenerator(seed + 77, 2);
+        detailNoise.setScale(0.045);
+
+        int bx = cx * 16;
+        int bz = cz * 16;
+
+        for (int x = bx; x < bx + 16; x++) {
+            for (int z = bz; z < bz + 16; z++) {
                 Landmarks.Site site = Landmarks.at(seed, x, z);
-                int h = site != null ? Landmarks.Y : height(seed, x, z);
-                double d = detail.noise(x, z, 0.5, 0.5, true);
-                Zone zone = zone(seed, x, z);
+                DarkBiome biome = biomeAt(seed, x, z);
+                int h = site != null
+                        ? Landmarks.Y
+                        : -492 + (int) Math.round(heightNoise.noise(x, z, 0.5, 0.5, true) * 16);
+                double d = detailNoise.noise(x, z, 0.5, 0.5, true);
+
                 set(g, x, FLOOR, z, Material.BEDROCK);
-                for (int y = FLOOR + 1; y < h; y++) set(g, x, y, z, Material.DEEPSLATE);
-                Material top = switch (zone) {
-                    case DEAD_FOREST -> d > 0.2 ? Material.COARSE_DIRT : d < -0.3 ? Material.GRAVEL : Material.TUFF;
-                    case CRYSTALS -> d > 0.3 ? Material.MOSS_BLOCK : Material.SMOOTH_BASALT;
-                    case FROZEN -> d > 0.4 ? Material.PACKED_ICE : Material.SNOW_BLOCK;
-                    case ASHLANDS -> d < -0.35 ? Material.LAVA : d > 0.25 ? Material.BASALT : Material.BLACKSTONE;
-                    case SOUL_VALLEY -> d > 0.2 ? Material.SOUL_SAND : Material.SOUL_SOIL;
-                };
-                set(g, x, h, z, site != null ? Landmarks.ground(site.type(), x, z) : top);
+                for (int y = FLOOR + 1; y < h; y++) {
+                    set(g, x, y, z, y < h - 5 ? Material.DEEPSLATE : biome.alt());
+                }
+                Material surface = d > 0.25 ? biome.alt() : (d < -0.35 ? Material.BLACKSTONE : biome.top());
+                set(g, x, h, z, site != null ? Landmarks.ground(site.type(), x, z) : surface);
             }
         }
-        Landmarks.Site site = Landmarks.cell(seed, Math.floorDiv(cx * 16, Landmarks.CELL), Math.floorDiv(cz * 16, Landmarks.CELL));
-        if (site != null && Math.hypot(cx * 16 + 8 - site.x(), cz * 16 + 8 - site.z()) < Landmarks.RADIUS + 24) {
+
+        Landmarks.Site site = Landmarks.cell(seed, Math.floorDiv(bx, Landmarks.CELL), Math.floorDiv(bz, Landmarks.CELL));
+        if (site != null && Math.hypot(bx + 8 - site.x(), bz + 8 - site.z()) < Landmarks.RADIUS + 24) {
             Landmarks.build(new Landmarks.Brush(g, cx, cz, site), site.type());
-            if (Math.hypot(cx * 16 + 8 - site.x(), cz * 16 + 8 - site.z()) < Landmarks.RADIUS + 16) return;
+            return;
         }
-        int x = cx * 16 + 6 + r.nextInt(4), z = cz * 16 + 6 + r.nextInt(4);
-        int y = height(seed, x, z) + 1;
-        Zone zone = zone(seed, x, z);
-        int roll = r.nextInt(1000);
-        if (roll < 1) keeperTower(g, r, x, y, z);
-        else if (roll < 2) castle(g, r, x, y, z);
-        else if (roll < 6) arch(g, x, y, z);
-        else if (roll < 9) altar(g, x, y, z);
-        else if (roll < 400) {
-            switch (zone) {
-                case DEAD_FOREST -> tree(g, r, x, y, z);
-                case CRYSTALS -> crystal(g, r, x, y, z);
-                case FROZEN -> frozenBody(g, r, x, y, z);
-                case ASHLANDS -> spike(g, r, x, y, z);
-                case SOUL_VALLEY -> ribs(g, r, x, y, z);
+
+        int x = bx + 4 + r.nextInt(8);
+        int z = bz + 4 + r.nextInt(8);
+        int y = -492 + (int) Math.round(heightNoise.noise(x, z, 0.5, 0.5, true) * 16) + 1;
+        DarkBiome biome = biomeAt(seed, x, z);
+
+        int roll = r.nextInt(100);
+        if (roll < 12) {
+            customStructure(g, r, biome, x, y, z);
+        } else if (roll < 42) {
+            prop(g, r, biome, x, y, z);
+        }
+    }
+
+    private static void prop(LimitedRegion g, Random r, DarkBiome b, int x, int y, int z) {
+        switch (b.prop()) {
+            case PILLAR -> box(g, x, y - 2, z, x, y + 6 + r.nextInt(8), z, b.alt());
+            case SPIRE -> {
+                int h = 8 + r.nextInt(12);
+                for (int i = 0; i < h; i++) {
+                    int w = i < 3 ? 1 : 0;
+                    box(g, x - w, y + i, z - w, x + w, y + i, z + w, i % 4 == 0 ? b.accent() : Material.BLACKSTONE);
+                }
+            }
+            case RIBS -> {
+                for (int k = -4; k <= 4; k += 4) {
+                    box(g, x - 3, y, z + k, x - 3, y + 4, z + k, Material.BONE_BLOCK);
+                    box(g, x + 3, y, z + k, x + 3, y + 4, z + k, Material.BONE_BLOCK);
+                    box(g, x - 2, y + 5, z + k, x + 2, y + 5, z + k, Material.BONE_BLOCK);
+                }
+            }
+            case CRYSTAL -> {
+                box(g, x, y - 1, z, x, y + 5 + r.nextInt(6), z, b.accent());
+                set(g, x, y + 1, z, Material.VERDANT_FROGLIGHT);
+            }
+            case LANTERN_ARCH -> {
+                box(g, x - 3, y, z, x - 3, y + 5, z, b.top());
+                box(g, x + 3, y, z, x + 3, y + 5, z, b.top());
+                box(g, x - 2, y + 6, z, x + 2, y + 6, z, b.top());
+                set(g, x, y + 5, z, Material.SOUL_LANTERN);
+            }
+            case CRYPT -> {
+                box(g, x - 2, y - 2, z - 2, x + 2, y, z + 2, b.top());
+                set(g, x, y + 1, z, Material.CHEST);
+            }
+            case BRAZIER -> {
+                box(g, x - 1, y, z - 1, x + 1, y, z + 1, Material.POLISHED_BLACKSTONE_BRICKS);
+                set(g, x, y + 1, z, Material.SOUL_FIRE);
+            }
+        }
+    }
+
+    /** Vlastni proceduralni struktury vázané na biom. */
+    private static void customStructure(LimitedRegion g, Random r, DarkBiome b, int x, int y, int z) {
+        int variant = r.nextInt(3);
+        if (variant == 0) {
+            // Monoliticka brana
+            for (int dx = -4; dx <= 4; dx++) {
+                for (int dz = -4; dz <= 4; dz++) {
+                    boolean edge = Math.abs(dx) == 4 || Math.abs(dz) == 4;
+                    set(g, x + dx, y - 1, z + dz, b.top());
+                    if (edge && (Math.abs(dx) == 4 && Math.abs(dz) == 4 || (dx + dz) % 2 == 0)) {
+                        box(g, x + dx, y, z + dz, x + dx, y + 7, z + dz, b.alt());
+                        set(g, x + dx, y + 8, z + dz, Material.SOUL_LANTERN);
+                    }
+                }
+            }
+        } else if (variant == 1) {
+            // Kruhovy oltar s krystalem
+            for (int dx = -3; dx <= 3; dx++) {
+                for (int dz = -3; dz <= 3; dz++) {
+                    if (dx * dx + dz * dz <= 10) set(g, x + dx, y - 1, z + dz, Material.DEEPSLATE_TILES);
+                }
+            }
+            box(g, x, y, z, x, y + 4, z, Material.OBSIDIAN);
+            set(g, x, y + 5, z, b.accent());
+        } else {
+            // Zřícená chodba s řetězy
+            box(g, x - 3, y - 1, z - 5, x + 3, y - 1, z + 5, b.top());
+            for (int dz = -4; dz <= 4; dz += 4) {
+                box(g, x - 3, y, z + dz, x - 3, y + 5, z + dz, b.alt());
+                box(g, x + 3, y, z + dz, x + 3, y + 5, z + dz, b.alt());
+                box(g, x - 2, y + 6, z + dz, x + 2, y + 6, z + dz, b.top());
+                set(g, x, y + 5, z + dz, Material.CHAIN);
             }
         }
     }
@@ -176,119 +323,5 @@ final class Underworld extends BlockPopulator implements Listener {
         for (int x = x1; x <= x2; x++)
             for (int y = y1; y <= y2; y++)
                 for (int z = z1; z <= z2; z++) set(g, x, y, z, m);
-    }
-
-    private static Material dark(Random r) {
-        int i = r.nextInt(10);
-        return i < 6 ? Material.DEEPSLATE_TILES : i < 8 ? Material.CRACKED_DEEPSLATE_TILES : Material.POLISHED_BLACKSTONE_BRICKS;
-    }
-
-    private static void tree(LimitedRegion g, Random r, int x, int y, int z) {
-        int h = 7 + r.nextInt(8);
-        box(g, x, y - 3, z, x, y + h, z, Material.DARK_OAK_WOOD);
-        for (int[] d : new int[][]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
-            int at = y + 3 + r.nextInt(h - 3);
-            for (int i = 1; i <= 3; i++) set(g, x + d[0] * i, at + i / 2, z + d[1] * i, i < 3 ? Material.DARK_OAK_WOOD : Material.DARK_OAK_FENCE);
-        }
-    }
-
-    private static void crystal(LimitedRegion g, Random r, int x, int y, int z) {
-        for (int k = 0; k < 6; k++) {
-            int dx = r.nextInt(7) - 3, dz = r.nextInt(7) - 3, h = 3 + r.nextInt(k == 0 ? 16 : 7);
-            box(g, x + dx, y - 3, z + dz, x + dx, y + h, z + dz, Material.LIME_STAINED_GLASS);
-            set(g, x + dx, y + 1, z + dz, Material.VERDANT_FROGLIGHT);
-        }
-    }
-
-    private static void frozenBody(LimitedRegion g, Random r, int x, int y, int z) {
-        box(g, x, y, z, x, y + 1, z, Material.BLUE_ICE);
-        set(g, x, y + 2, z, Material.SKELETON_SKULL);
-        for (int k = 0; k < 3; k++) {
-            int dx = r.nextInt(7) - 3, dz = r.nextInt(7) - 3;
-            box(g, x + dx, y - 2, z + dz, x + dx, y + r.nextInt(5), z + dz, Material.PACKED_ICE);
-        }
-    }
-
-    private static void spike(LimitedRegion g, Random r, int x, int y, int z) {
-        int h = 6 + r.nextInt(14);
-        for (int i = -3; i < h; i++) {
-            int w = i < h / 3 ? 1 : 0;
-            box(g, x - w, y + i, z - w, x + w, y + i, z + w, r.nextInt(6) == 0 ? Material.MAGMA_BLOCK : Material.BLACKSTONE);
-        }
-    }
-
-    private static void ribs(LimitedRegion g, Random r, int x, int y, int z) {
-        for (int k = -6; k <= 6; k += 3) {
-            for (int side : new int[]{-4, 4}) box(g, x + side, y - 2, z + k, x + side, y + 4, z + k, Material.BONE_BLOCK);
-            box(g, x - 3, y + 5, z + k, x + 3, y + 5, z + k, Material.BONE_BLOCK);
-        }
-        box(g, x, y + 6, z - 6, x, y + 6, z + 6, Material.BONE_BLOCK);
-        set(g, x + r.nextInt(3) - 1, y - 1, z, Material.SOUL_SOIL);
-        set(g, x, y - 1, z, Material.SOUL_SOIL);
-        set(g, x, y, z, Material.SOUL_FIRE);
-    }
-
-    /** Vysoka vez Soul Keeperu se stenou z redstone lamp. */
-    private static void keeperTower(LimitedRegion g, Random r, int x, int y, int z) {
-        for (int i = -6; i <= 45; i++) {
-            for (int dx = -5; dx <= 5; dx++) {
-                for (int dz = -5; dz <= 5; dz++) {
-                    boolean wall = Math.abs(dx) == 5 || Math.abs(dz) == 5;
-                    boolean floor = i % 10 == 0 || i < 0;
-                    boolean door = dz == 5 && Math.abs(dx) <= 1 && i >= 1 && i <= 4;
-                    boolean hole = dx == 3 && dz == -3 && i > 0;
-                    Material m = Material.AIR;
-                    if (!door && !hole && (wall || floor)) m = dark(r);
-                    set(g, x + dx, y + i, z + dz, m);
-                }
-            }
-        }
-        box(g, x + 3, y + 1, z - 4, x + 3, y + 40, z - 4, Material.DEEPSLATE_BRICKS);
-        var ladder = Bukkit.createBlockData("minecraft:ladder[facing=south]");
-        for (int i = 1; i <= 40; i++) if (g.isInRegion(x + 3, y + i, z - 3)) g.setBlockData(x + 3, y + i, z - 3, ladder);
-        box(g, x - 3, y + 32, z + 5, x + 3, y + 37, z + 5, Material.REDSTONE_LAMP);
-        for (int dx = -5; dx <= 5; dx += 10)
-            for (int dz = -5; dz <= 5; dz += 10) {
-                box(g, x + dx, y + 46, z + dz, x + dx, y + 50, z + dz, Material.POLISHED_BLACKSTONE_BRICKS);
-                set(g, x + dx, y + 51, z + dz, Material.SOUL_LANTERN);
-            }
-        set(g, x, y + 41, z, Material.CHEST);
-        set(g, x, y + 1, z, Material.CHEST);
-        set(g, x - 4, y + 1, z - 4, Material.SOUL_LANTERN);
-    }
-
-    private static void castle(LimitedRegion g, Random r, int x, int y, int z) {
-        for (int dx = -13; dx <= 13; dx++) {
-            for (int dz = -13; dz <= 13; dz++) {
-                for (int i = -6; i < 0; i++) set(g, x + dx, y + i, z + dz, Material.DEEPSLATE_BRICKS);
-                boolean wall = Math.abs(dx) == 13 || Math.abs(dz) == 13;
-                boolean corner = Math.abs(dx) >= 10 && Math.abs(dz) >= 10;
-                int h = corner ? 16 : wall ? 8 + ((dx + dz) & 1) : 0;
-                if (dz == 13 && Math.abs(dx) <= 2) h = 0;
-                for (int i = 0; i < 18; i++) set(g, x + dx, y + i, z + dz, i < h ? dark(r) : Material.AIR);
-            }
-        }
-        box(g, x - 3, y, z - 13, x + 3, y, z - 8, Material.CRYING_OBSIDIAN);
-        set(g, x, y + 1, z - 11, Material.CHEST);
-        set(g, x - 4, y, z + 12, Material.SOUL_LANTERN);
-        set(g, x + 4, y, z + 12, Material.SOUL_LANTERN);
-    }
-
-    private static void arch(LimitedRegion g, int x, int y, int z) {
-        box(g, x - 4, y - 4, z, x - 3, y + 8, z, Material.POLISHED_BLACKSTONE_BRICKS);
-        box(g, x + 3, y - 4, z, x + 4, y + 8, z, Material.POLISHED_BLACKSTONE_BRICKS);
-        box(g, x - 2, y + 9, z, x + 2, y + 9, z, Material.POLISHED_BLACKSTONE_BRICKS);
-        set(g, x, y + 8, z, Material.SOUL_LANTERN);
-    }
-
-    private static void altar(LimitedRegion g, int x, int y, int z) {
-        box(g, x - 3, y - 4, z - 3, x + 3, y - 1, z + 3, Material.DEEPSLATE_TILES);
-        set(g, x, y, z, Material.CRYING_OBSIDIAN);
-        set(g, x, y + 1, z, Material.CHEST);
-        for (int dx = -3; dx <= 3; dx += 6)
-            for (int dz = -3; dz <= 3; dz += 6) {
-                box(g, x + dx, y, z + dz, x + dx, y + 3, z + dz, Material.POLISHED_BLACKSTONE_BRICKS);
-                set(g, x + dx, y + 4, z + dz, Material.SOUL_LANTERN);
-            }
     }
 }
